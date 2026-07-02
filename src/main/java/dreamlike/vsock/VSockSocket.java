@@ -2,12 +2,14 @@ package dreamlike.vsock;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelOutboundBuffer;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.EventLoop;
 import io.netty.channel.IoEvent;
 import io.netty.channel.IoEventLoop;
 import io.netty.channel.IoRegistration;
+import io.netty.channel.RecvByteBufAllocator;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.epoll.Epoll;
 import io.netty.channel.epoll.LinuxSocket;
@@ -21,6 +23,7 @@ import io.netty.util.concurrent.GenericFutureListener;
 import io.netty.util.concurrent.Promise;
 
 import java.io.IOException;
+import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.NotYetConnectedException;
@@ -46,27 +49,23 @@ public class VSockSocket extends EmbeddedChannel {
     private final LinuxSocket linuxSocket;
     private final AtomicInteger connectStatus;
     private final AtomicBoolean closed;
-    private final IoUringVsockIoHandle ioHandle;
     private final Promise<Void> connectPromise;
 
+    private Channel.Unsafe delayedUnsafe;
     private IoRegistration ioRegistration;
     private ByteBuf readBuffer;
-    private ByteBuf writeBuffer;
-    private boolean connectInFlight;
-    private boolean readInFlight;
-    private boolean writeInFlight;
     private long connectId;
     private long readId;
     private long writeId;
-    private ChannelOutboundBuffer outboundBuffer;
     private ByteBuffer connectAddressMemory;
+    private ChannelPromise delayedClosePromise;
+    private boolean cancelSubmitted;
 
     VSockSocket(int fd) {
         this.linuxSocket = LinuxSocket.newSocket(fd);
         this.eventLoopRef = new AtomicReference<>();
         this.connectStatus = new AtomicInteger(CONNECTED);
         this.closed = new AtomicBoolean();
-        this.ioHandle = new IoUringVsockIoHandle();
         this.connectPromise = newPromise();
         this.connectPromise.setSuccess(null);
     }
@@ -76,13 +75,15 @@ public class VSockSocket extends EmbeddedChannel {
         this.eventLoopRef = new AtomicReference<>(ioEventLoop);
         this.connectStatus = new AtomicInteger(NOT_CONNECTED);
         this.closed = new AtomicBoolean();
-        this.ioHandle = new IoUringVsockIoHandle();
         this.connectPromise = newPromise();
     }
 
     @Override
     protected void doWrite(ChannelOutboundBuffer in) throws Exception {
-        outboundBuffer = in;
+        if (closed.get() || isClosePending()) {
+            failFlushed(in, new ClosedChannelException());
+            return;
+        }
         if (connectStatus.get() != CONNECTED) {
             failFlushed(in, new NotYetConnectedException());
             return;
@@ -125,7 +126,8 @@ public class VSockSocket extends EmbeddedChannel {
     }
 
     private void submitRead() {
-        if (closed.get() || ioRegistration == null || readInFlight || connectStatus.get() != CONNECTED) {
+        if (closed.get() || isClosePending() || ioRegistration == null
+                || readId != 0 || connectStatus.get() != CONNECTED) {
             return;
         }
         ByteBuf buffer = readBuffer;
@@ -147,7 +149,6 @@ public class VSockSocket extends EmbeddedChannel {
                 throw new IOException("io_uring recv submit failed");
             }
             readId = id;
-            readInFlight = true;
         } catch (Throwable cause) {
             failAndClose(cause);
         }
@@ -161,7 +162,7 @@ public class VSockSocket extends EmbeddedChannel {
             return newSucceededFuture();
         }
         ChannelPromise channelPromise = newPromise();
-        eventLoop.register(ioHandle)
+        eventLoop.register(new IoUringVsockIoHandle())
                 .addListener(new GenericFutureListener<io.netty.util.concurrent.Future<? super IoRegistration>>() {
                     @Override
                     public void operationComplete(io.netty.util.concurrent.Future<? super IoRegistration> future) throws Exception {
@@ -206,7 +207,6 @@ public class VSockSocket extends EmbeddedChannel {
                 throw new IOException("io_uring connect submit failed");
             }
             connectId = id;
-            connectInFlight = true;
         } catch (Throwable cause) {
             connectAddressMemory = null;
             failConnect(cause);
@@ -215,9 +215,8 @@ public class VSockSocket extends EmbeddedChannel {
 
     private void handleConnectComplete(int res) {
         connectId = 0;
-        connectInFlight = false;
         connectAddressMemory = null;
-        if (closed.get()) {
+        if (closed.get() || isClosePending()) {
             connectPromise.tryFailure(new ClosedChannelException());
             return;
         }
@@ -265,7 +264,8 @@ public class VSockSocket extends EmbeddedChannel {
     }
 
     private void scheduleWrite() {
-        if (closed.get() || writeInFlight || ioRegistration == null || outboundBuffer == null) {
+        ChannelOutboundBuffer outboundBuffer = unsafe().outboundBuffer();
+        if (closed.get() || isClosePending() || writeId != 0 || ioRegistration == null || outboundBuffer == null) {
             return;
         }
         for (;;) {
@@ -278,8 +278,6 @@ public class VSockSocket extends EmbeddedChannel {
                 outboundBuffer.remove();
                 continue;
             }
-            buffer.retain();
-            boolean submitted = false;
             try {
                 long address = VSockIoUringOps.memoryAddress(buffer) + buffer.readerIndex();
                 long id = ioRegistration.submit(VSockIoUringOps.send(
@@ -287,62 +285,45 @@ public class VSockSocket extends EmbeddedChannel {
                 if (id == 0) {
                     throw new IOException("io_uring send submit failed");
                 }
-                writeBuffer = buffer;
                 writeId = id;
-                writeInFlight = true;
-                submitted = true;
                 return;
             } catch (Throwable cause) {
                 outboundBuffer.remove(cause);
                 pipeline().fireExceptionCaught(cause);
-            } finally {
-                if (!submitted) {
-                    buffer.release();
-                }
             }
         }
     }
 
     private void handleWriteComplete(int res) {
-        ByteBuf submittedBuffer = writeBuffer;
-        writeBuffer = null;
         writeId = 0;
-        writeInFlight = false;
-        try {
-            if (closed.get()) {
-                return;
-            }
-            ChannelOutboundBuffer buffer = outboundBuffer;
-            if (buffer.current() == null) {
-                return;
-            }
-            if (res > 0) {
-                buffer.removeBytes(res);
-                scheduleWrite();
-            } else if (res == VSockIoUringOps.ERRNO_ECANCELED_NEGATIVE) {
-                // The fd is closing; leave promises to the close path.
-            } else if (res == 0) {
-                Throwable cause = new IOException("io_uring send completed without progress");
-                buffer.remove(cause);
-                pipeline().fireExceptionCaught(cause);
-                scheduleWrite();
-            } else {
-                Throwable cause = VSockIoUringOps.ioException("io_uring send", res);
-                buffer.remove(cause);
-                pipeline().fireExceptionCaught(cause);
-                closeChannel();
-            }
-        } finally {
-            if (submittedBuffer != null) {
-                submittedBuffer.release();
-            }
+        if (closed.get()) {
+            return;
+        }
+        ChannelOutboundBuffer buffer = unsafe().outboundBuffer();
+        if (buffer == null || buffer.current() == null) {
+            return;
+        }
+        if (res > 0) {
+            buffer.removeBytes(res);
+            scheduleWrite();
+        } else if (res == VSockIoUringOps.ERRNO_ECANCELED_NEGATIVE) {
+            // The fd is closing; leave promises to the close path.
+        } else if (res == 0) {
+            Throwable cause = new IOException("io_uring send completed without progress");
+            buffer.remove(cause);
+            pipeline().fireExceptionCaught(cause);
+            scheduleWrite();
+        } else {
+            Throwable cause = VSockIoUringOps.ioException("io_uring send", res);
+            buffer.remove(cause);
+            pipeline().fireExceptionCaught(cause);
+            closeChannel();
         }
     }
 
     private void handleReadComplete(int res) {
         readId = 0;
-        readInFlight = false;
-        if (closed.get()) {
+        if (closed.get() || isClosePending()) {
             releaseReadBuffer();
             return;
         }
@@ -392,14 +373,6 @@ public class VSockSocket extends EmbeddedChannel {
         }
     }
 
-    private void releaseWriteBuffer() {
-        ByteBuf buffer = writeBuffer;
-        writeBuffer = null;
-        if (buffer != null) {
-            buffer.release();
-        }
-    }
-
     private void closeChannel() {
         EventLoop eventLoop;
         try {
@@ -423,13 +396,10 @@ public class VSockSocket extends EmbeddedChannel {
     private void closeQuietly() {
         if (closed.compareAndSet(false, true)) {
             cancelOutstandingOps();
-            if (!readInFlight) {
+            if (readId == 0) {
                 releaseReadBuffer();
             }
-            if (!writeInFlight) {
-                releaseWriteBuffer();
-            }
-            if (!connectInFlight) {
+            if (connectId == 0) {
                 connectAddressMemory = null;
             }
             try {
@@ -442,21 +412,22 @@ public class VSockSocket extends EmbeddedChannel {
     }
 
     private void cancelOutstandingOps() {
+        if (cancelSubmitted) {
+            return;
+        }
+        cancelSubmitted = true;
         IoRegistration registration = ioRegistration;
         if (registration == null || !registration.isValid()) {
             return;
         }
         if (connectId != 0) {
             submitCancel(registration, connectId);
-            connectId = 0;
         }
         if (readId != 0) {
             submitCancel(registration, readId);
-            readId = 0;
         }
         if (writeId != 0) {
             submitCancel(registration, writeId);
-            writeId = 0;
         }
     }
 
@@ -469,7 +440,19 @@ public class VSockSocket extends EmbeddedChannel {
     }
 
     private boolean hasInFlightOps() {
-        return connectInFlight || readInFlight || writeInFlight;
+        return connectId != 0 || readId != 0 || writeId != 0;
+    }
+
+    private boolean isClosePending() {
+        return delayedClosePromise != null;
+    }
+
+    private void closeIfDelayedAndReady() {
+        ChannelPromise promise = delayedClosePromise;
+        if (promise != null && !hasInFlightOps()) {
+            delayedClosePromise = null;
+            ((DelayedCloseUnsafe) unsafe()).closeNow(promise);
+        }
     }
 
     private void cancelRegistrationIfIdle() {
@@ -485,6 +468,125 @@ public class VSockSocket extends EmbeddedChannel {
             closeQuietly();
         } finally {
             super.doClose();
+        }
+    }
+
+    @Override
+    public Channel.Unsafe unsafe() {
+        Channel.Unsafe unsafe = delayedUnsafe;
+        if (unsafe == null) {
+            unsafe = new DelayedCloseUnsafe(super.unsafe());
+            delayedUnsafe = unsafe;
+        }
+        return unsafe;
+    }
+
+    private final class DelayedCloseUnsafe implements Channel.Unsafe {
+        private final Channel.Unsafe delegate;
+
+        DelayedCloseUnsafe(Channel.Unsafe delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public RecvByteBufAllocator.Handle recvBufAllocHandle() {
+            return delegate.recvBufAllocHandle();
+        }
+
+        @Override
+        public SocketAddress localAddress() {
+            return delegate.localAddress();
+        }
+
+        @Override
+        public SocketAddress remoteAddress() {
+            return delegate.remoteAddress();
+        }
+
+        @Override
+        public void register(EventLoop eventLoop, ChannelPromise promise) {
+            delegate.register(eventLoop, promise);
+        }
+
+        @Override
+        public void bind(SocketAddress localAddress, ChannelPromise promise) {
+            delegate.bind(localAddress, promise);
+        }
+
+        @Override
+        public void connect(SocketAddress remoteAddress, SocketAddress localAddress, ChannelPromise promise) {
+            delegate.connect(remoteAddress, localAddress, promise);
+        }
+
+        @Override
+        public void disconnect(ChannelPromise promise) {
+            delegate.disconnect(promise);
+        }
+
+        @Override
+        public void close(ChannelPromise promise) {
+            if (closeFuture().isDone()) {
+                delegate.close(promise);
+                return;
+            }
+            ChannelPromise closePromise = promise.unvoid();
+            ChannelPromise pendingClose = delayedClosePromise;
+            if (pendingClose != null) {
+                pendingClose.addListener(future -> {
+                    if (future.isSuccess()) {
+                        closePromise.setSuccess();
+                    } else {
+                        closePromise.setFailure(future.cause());
+                    }
+                });
+                return;
+            }
+            if (!hasInFlightOps()) {
+                delegate.close(closePromise);
+                return;
+            }
+            delayedClosePromise = closePromise;
+            cancelOutstandingOps();
+            closeIfDelayedAndReady();
+        }
+
+        void closeNow(ChannelPromise promise) {
+            delegate.close(promise);
+        }
+
+        @Override
+        public void closeForcibly() {
+            delegate.closeForcibly();
+        }
+
+        @Override
+        public void deregister(ChannelPromise promise) {
+            delegate.deregister(promise);
+        }
+
+        @Override
+        public void beginRead() {
+            delegate.beginRead();
+        }
+
+        @Override
+        public void write(Object msg, ChannelPromise promise) {
+            delegate.write(msg, promise);
+        }
+
+        @Override
+        public void flush() {
+            delegate.flush();
+        }
+
+        @Override
+        public ChannelPromise voidPromise() {
+            return delegate.voidPromise();
+        }
+
+        @Override
+        public ChannelOutboundBuffer outboundBuffer() {
+            return delegate.outboundBuffer();
         }
     }
 
@@ -512,6 +614,7 @@ public class VSockSocket extends EmbeddedChannel {
                         break;
                 }
             } finally {
+                closeIfDelayedAndReady();
                 cancelRegistrationIfIdle();
             }
         }

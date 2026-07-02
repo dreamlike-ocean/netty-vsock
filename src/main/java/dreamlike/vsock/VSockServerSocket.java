@@ -26,18 +26,15 @@ public class VSockServerSocket extends EmbeddedChannel {
 
     private final IoEventLoop ioEventLoop;
     private final VSockAddress vSockAddress;
-    private final IoUringVsockServerIoHandle ioHandle;
     private final LinuxSocket linuxSocket;
     private final AtomicBoolean closed;
     private IoRegistration ioRegistration;
-    private boolean acceptInFlight;
     private long acceptId;
 
     public VSockServerSocket(IoEventLoop ioEventLoop, VSockAddress vSockAddress)  {
         this.linuxSocket = LinuxSocket.newVSockStream();
         this.ioEventLoop = ioEventLoop;
         this.vSockAddress = vSockAddress;
-        this.ioHandle = new IoUringVsockServerIoHandle();
         this.closed = new AtomicBoolean();
     }
 
@@ -46,7 +43,7 @@ public class VSockServerSocket extends EmbeddedChannel {
             linuxSocket.bindVSock(vSockAddress);
             linuxSocket.listen(16);
             ChannelPromise listenFuture = newPromise();
-            ioEventLoop.register(ioHandle)
+            ioEventLoop.register(new IoUringVsockServerIoHandle())
                     .addListener(new GenericFutureListener<>() {
                         @Override
                         public void operationComplete(Future<? super IoRegistration> future) throws Exception {
@@ -80,7 +77,7 @@ public class VSockServerSocket extends EmbeddedChannel {
     }
 
     private boolean submitAccept() {
-        if (closed.get() || acceptInFlight || ioRegistration == null) {
+        if (closed.get() || acceptId != 0 || ioRegistration == null) {
             return false;
         }
         long id = ioRegistration.submit(VSockIoUringOps.accept(linuxSocket.intValue()));
@@ -89,13 +86,11 @@ public class VSockServerSocket extends EmbeddedChannel {
             return false;
         }
         acceptId = id;
-        acceptInFlight = true;
         return true;
     }
 
     private void handleAcceptComplete(int res) {
         acceptId = 0;
-        acceptInFlight = false;
         if (closed.get()) {
             closeAcceptedFd(res);
             return;
@@ -103,6 +98,7 @@ public class VSockServerSocket extends EmbeddedChannel {
         if (res >= 0) {
             try {
                 VSockSocket vSockSocket = new VSockSocket(res);
+                vSockSocket.setEventLoop(ioEventLoop);
                 submitAccept();
                 VSockServerSocket.this.writeOneInbound(vSockSocket);
             } catch (Throwable cause) {
@@ -176,13 +172,12 @@ public class VSockServerSocket extends EmbeddedChannel {
             } catch (Throwable ignore) {
                 // Best-effort cancellation; fd close will also complete pending accept.
             }
-            acceptId = 0;
         }
     }
 
     private void cancelRegistrationIfIdle() {
         IoRegistration registration = ioRegistration;
-        if (closed.get() && registration != null && registration.isValid() && !acceptInFlight) {
+        if (closed.get() && registration != null && registration.isValid() && acceptId == 0) {
             registration.cancel();
         }
     }

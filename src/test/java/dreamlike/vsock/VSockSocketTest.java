@@ -14,10 +14,13 @@ import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.Future;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -79,6 +82,31 @@ class VSockSocketTest {
         }
     }
 
+    @Test
+    void closeWaitsForInFlightWriteCompletion() throws Exception {
+        assumeTrue(IoUring.isAvailable(), "io_uring is not available: " + IoUring.unavailabilityCause());
+        assumeTrue(isVSockAvailable(), "AF_VSOCK is not available on this host");
+
+        MultiThreadIoEventLoopGroup group = new MultiThreadIoEventLoopGroup(1, IoUringIoHandler.newFactory());
+        VSockSocket socket = new VSockSocket(group.next());
+        try {
+            setLongField(socket, "writeId", 1);
+
+            Future<?> closeFuture = socket.close();
+            assertFalse(closeFuture.isDone(), "close should be delayed while writeId is in-flight");
+
+            setLongField(socket, "writeId", 0);
+            invoke(socket, "closeIfDelayedAndReady");
+
+            awaitSuccess(closeFuture);
+            assertTrue(socket.closeFuture().isDone());
+        } finally {
+            closeQuietly(socket);
+            group.shutdownGracefully(0, TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                    .await(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+    }
+
     private static boolean isVSockAvailable() {
         try {
             Epoll.ensureAvailability();
@@ -88,6 +116,18 @@ class VSockSocketTest {
         } catch (Throwable ignore) {
             return false;
         }
+    }
+
+    private static void setLongField(Object target, String name, long value) throws Exception {
+        Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        field.setLong(target, value);
+    }
+
+    private static void invoke(Object target, String name) throws Exception {
+        Method method = target.getClass().getDeclaredMethod(name);
+        method.setAccessible(true);
+        method.invoke(target);
     }
 
     private static ByteBuf heapPayload(int seed) {
